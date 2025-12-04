@@ -1,111 +1,121 @@
-// Jenkinsfile (Declarative) - Python project example
+// Jenkinsfile (Windows agent)
 pipeline {
-  agent any
+  agent { label 'windows' } // change/remove label if you want 'any' or specific node
 
   environment {
-    // If you added a GitHub token in Jenkins credentials as 'github-token'
-    GITHUB_TOKEN = credentials('github-token') // optional: used for posting statuses, etc.
-    PYTHONUNBUFFERED = "1"
+    // If python isn't on PATH for the Jenkins service account, set full path here:
+    // PYTHON = 'C:\\Python39\\python.exe'
+    PYTHON = 'python' 
+    VENV_DIR = '.venv'
   }
 
   options {
-    skipDefaultCheckout(true)
+    // keep last 20 builds
     buildDiscarder(logRotator(numToKeepStr: '20'))
+    // show timestamps in console
     timestamps()
+    // allocate a pty-like console for better output (helpful on Windows)
+    ansiColor('xterm')
   }
 
   stages {
     stage('Checkout') {
       steps {
-        // Checkout current branch (works for Multibranch and Pipeline from SCM)
         checkout scm
       }
     }
 
-    stage('Setup Python') {
+    stage('Prepare Python virtualenv') {
       steps {
-        script {
-          // If using linux agent with python3 installed
-          sh '''
-            python3 -m venv .venv
-            . .venv/bin/activate
-            python -m pip install --upgrade pip
-            if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          '''
-        }
+        bat """
+        if not exist %VENV_DIR% (
+          %PYTHON% -m venv %VENV_DIR%
+        )
+        call %VENV_DIR%\\\\Scripts\\\\activate
+        %VENV_DIR%\\\\Scripts\\\\python -m pip install --upgrade pip setuptools wheel
+        if exist requirements.txt (
+          %VENV_DIR%\\\\Scripts\\\\python -m pip install -r requirements.txt
+        )
+        """
       }
     }
 
-    stage('Lint') {
+    stage('Lint (optional)') {
       steps {
-        script {
-          // run flake8 if available; ignore if not.
-          sh '''
-            if command -v flake8 >/dev/null 2>&1; then
-              flake8 || true
-            else
-              echo "flake8 not installed, skipping lint"
-            fi
-          '''
-        }
+        bat """
+        call %VENV_DIR%\\\\Scripts\\\\activate
+        REM run flake8 if available; won't fail the build if missing
+        %VENV_DIR%\\\\Scripts\\\\python -c "import importlib,sys; \
+        sys.exit(0 if importlib.util.find_spec('flake8') else 0)"
+        if exist .\\requirements.txt (
+          call %VENV_DIR%\\\\Scripts\\\\python -m pip show flake8 >nul 2>&1 && (
+            call %VENV_DIR%\\\\Scripts\\\\python -m flake8 || echo LINT FAILED
+          ) || echo "flake8 not installed, skipping lint"
+        ) else (
+          echo "No requirements.txt — skipping lint"
+        )
+        """
       }
-      // optional: do not fail build on lint; adjust as you like
+      // keep lint failures from failing the build; remove this `post` if you want strict lint
+      post { unstable { echo 'Lint stage finished' } }
     }
 
-    stage('Test') {
+    stage('Run tests') {
       steps {
-        script {
-          sh '''
-            if [ -f pytest.ini ] || [ -d tests ]; then
-              pip install pytest || true
-              pytest -q || exit 1
-            else
-              echo "No tests detected"
-            fi
-          '''
-        }
-      }
-    }
-
-    stage('Build Artifact') {
-      steps {
-        script {
-          // If you want a zip artifact
-          sh '''
-            mkdir -p build
-            zip -r build/artifact-${GIT_COMMIT:0:7}.zip . -x .git\\* .venv\\* build\\*
-          '''
-        }
+        bat """
+        call %VENV_DIR%\\\\Scripts\\\\activate
+        REM Install pytest if tests directory exists or pytest.ini present
+        if exist tests\\*.* (
+          %VENV_DIR%\\\\Scripts\\\\python -m pip install pytest >nul 2>&1 || echo "pytest install failed"
+          %VENV_DIR%\\\\Scripts\\\\python -m pytest --junitxml=reports\\junit-results.xml -q
+        ) else (
+          echo "No tests found (no tests folder)."
+        )
+        """
       }
     }
 
-    stage('Docker Build (optional)') {
-      when {
-        expression { fileExists('Dockerfile') }
-      }
+    stage('Package artifact') {
       steps {
-        script {
-          // Requires Docker installed on agent/cloud node
-          sh '''
-            docker build -t myimage:${GIT_COMMIT:0:7} .
-            # Optionally push to registry (login required)
-          '''
-        }
+        bat """
+        call %VENV_DIR%\\\\Scripts\\\\activate
+        if not exist build mkdir build
+        REM create a zip of the repo excluding venv and build folder
+        powershell -Command "Compress-Archive -Path (Get-ChildItem -Path . -Force | Where-Object { $_.Name -notin @('.git','%VENV_DIR%','build') }) -DestinationPath build\\artifact-%BRANCH_NAME%-%BUILD_NUMBER%.zip -Force"
+        """
+      }
+    }
+
+    stage('Optional: Run automation') {
+      steps {
+        bat """
+        call %VENV_DIR%\\\\Scripts\\\\activate
+        REM Change to the script you want to run (app.py or main script)
+        if exist app.py (
+          %VENV_DIR%\\\\Scripts\\\\python app.py
+        ) else (
+          echo "No app.py found — skipping run stage"
+        )
+        """
       }
     }
   }
 
   post {
     always {
+      // collect test results if created
+      junit allowEmptyResults: true, testResults: 'reports\\junit-results.xml'
       archiveArtifacts artifacts: 'build/**', allowEmptyArchive: true
-      junit allowEmptyResults: true, testResults: '**/test-reports/*.xml' // if you produce junit xml
       cleanWs()
     }
     success {
-      echo "Build succeeded"
+      echo "Build succeeded — artifacts archived (if any)."
+    }
+    unstable {
+      echo "Build finished unstable (lint/test warnings)."
     }
     failure {
-      echo "Build failed"
+      echo "Build failed — check console output."
     }
   }
 }
